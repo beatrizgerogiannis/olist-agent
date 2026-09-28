@@ -298,7 +298,15 @@ _TOOL_USE_FAILED_ERROR = (
 )
 
 
-def test_ask_tool_use_failed_error_retries_once_and_returns_success(
+def _patch_out_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neutraliza ``_TOOL_USE_FAILED_RETRY_BACKOFF_SECONDS`` nos testes de retry
+    de ``tool_use_failed`` — o backoff é real (`time.sleep`) em produção, mas não
+    há motivo para os testes esperarem por ele.
+    """
+    monkeypatch.setattr(api.time, "sleep", lambda _seconds: None)
+
+
+def test_ask_tool_use_failed_error_retries_and_returns_success(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Reproduz o incidente de 2026-09-21 ("em 2017, quantas vendas houve?", ver
@@ -306,8 +314,10 @@ def test_ask_tool_use_failed_error_retries_once_and_returns_success(
     # tests/test_agent.py que reproduz o mesmo erro com um fake Model): o
     # modelo principal tenta chamar a tool inexistente `agent_answer` e a Groq
     # rejeita a chamada. É um erro de geração de um único turno, não de
-    # infraestrutura — `ask` tenta de novo automaticamente antes de desistir, e
-    # aqui a 2ª tentativa tem sucesso.
+    # infraestrutura — `ask` tenta de novo automaticamente (até
+    # `_TOOL_USE_FAILED_MAX_ATTEMPTS` vezes) antes de desistir, e aqui a 2ª
+    # tentativa (de até 3) já tem sucesso.
+    _patch_out_retry_backoff(monkeypatch)
     answer = AgentAnswer(
         status="answered",
         answer="45101 vendas foram registradas em 2017.",
@@ -330,19 +340,56 @@ def test_ask_tool_use_failed_error_retries_once_and_returns_success(
     assert body["answer"] == answer.answer
 
 
-def test_ask_tool_use_failed_error_persisting_after_retry_returns_insufficient_data(
+def test_ask_tool_use_failed_error_recovers_on_third_attempt(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Mesmo cenário do teste acima, mas o erro `tool_use_failed` se repete na
-    # retentativa: em vez de propagar como 502 para quem usa a demo pública,
-    # `ask` devolve uma `AgentAnswer` honesta com `status="insufficient_data"`
-    # e 200 (mesma filosofia de ADR-0005 — degradar graciosamente em vez de
-    # expor erro cru de infraestrutura).
+    # Mesmo cenário dos dois testes acima, mas só a 3ª tentativa (a última antes
+    # de `ask` desistir, ver `_TOOL_USE_FAILED_MAX_ATTEMPTS`) tem sucesso — cobre
+    # o caso adicionado em 2026-09-24 depois da revalidação de 2026-09-24
+    # (`docs/eval_report.md`, seção "Revisão") mostrar que uma única retentativa
+    # não bastava para boa parte das ocorrências reais.
+    _patch_out_retry_backoff(monkeypatch)
+    answer = AgentAnswer(
+        status="answered",
+        answer="45101 vendas foram registradas em 2017.",
+        confidence=0.99,
+        sql_used=[
+            "SELECT COUNT(*) FROM orders WHERE "
+            "EXTRACT(YEAR FROM order_purchase_timestamp) = 2017"
+        ],
+        sources=[SourceReference(table="orders", row_count=1)],
+    )
+    _use_fake_agent(
+        monkeypatch,
+        _FakeAgent(results=[_TOOL_USE_FAILED_ERROR, _TOOL_USE_FAILED_ERROR, answer]),
+    )
+
+    response = client.post("/ask", json={"question": "em 2017, quantas vendas houve?"})
+
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert body["status"] == "answered"
+    assert body["answer"] == answer.answer
+
+
+def test_ask_tool_use_failed_error_persisting_after_all_retries_returns_insufficient_data(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Mesmo cenário dos testes acima, mas o erro `tool_use_failed` se repete nas
+    # `_TOOL_USE_FAILED_MAX_ATTEMPTS` tentativas: em vez de propagar como 502
+    # para quem usa a demo pública, `ask` devolve uma `AgentAnswer` honesta com
+    # `status="insufficient_data"` e 200 (mesma filosofia de ADR-0005 — degradar
+    # graciosamente em vez de expor erro cru de infraestrutura).
+    _patch_out_retry_backoff(monkeypatch)
     fake_metrics = SimpleNamespace(total_tokens=555)
     _use_fake_agent(
         monkeypatch,
         _FakeAgent(
-            results=[_TOOL_USE_FAILED_ERROR, _TOOL_USE_FAILED_ERROR],
+            results=[
+                _TOOL_USE_FAILED_ERROR,
+                _TOOL_USE_FAILED_ERROR,
+                _TOOL_USE_FAILED_ERROR,
+            ],
             metrics=fake_metrics,
         ),
     )
@@ -353,6 +400,7 @@ def test_ask_tool_use_failed_error_persisting_after_retry_returns_insufficient_d
     body = response.json()
     assert body["status"] == "insufficient_data"
     assert body["confidence"] == 0.0
+    assert "2 novas tentativas" in body["answer"]
     assert response.headers["x-total-tokens"] == "555"
 
 

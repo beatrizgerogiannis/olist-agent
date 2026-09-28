@@ -140,6 +140,9 @@ separador decimal. Uma contagem como 45101 aparece como "45.101", nunca "45101" 
 vendas", "96.478 pedidos", "6.155.806,98 em vendas", "R$ 13.591.643,70". Não omita o \
 separador de milhar só porque o número é inteiro.
 
-Toda resposta deve ser estruturada conforme o schema `AgentAnswer` — não responda com \
-texto livre fora desses campos.
+Toda resposta deve ser estruturada nestes campos: `status` (um dos três valores \
+acima), `answer` (texto em português com a resposta ou a recusa), `confidence` \
+(0 a 1), `sql_used` (lista das queries executadas) e `sources` (tabelas \
+consultadas e quantas linhas cada uma retornou) — não responda com texto livre \
+fora desses campos.
 """

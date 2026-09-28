@@ -60,3 +60,19 @@ def test_system_prompt_no_longer_calls_out_to_a_get_schema_tool() -> None:
     # existe (nem chame) uma tool para descobri-lo" foi perdida numa edição futura.
     assert "get_schema" not in SYSTEM_PROMPT
     assert "a tool `query_sales`" in SYSTEM_PROMPT
+
+
+def test_system_prompt_does_not_name_the_output_schema_class() -> None:
+    # 2026-09-24 (ver data_agent/api.py::_is_tool_use_failed_payload e
+    # docs/eval_report.md, seção "Revisão" de 2026-09-24): o prompt citava o nome
+    # literal da classe Python `AgentAnswer` ("estruturada conforme o schema
+    # `AgentAnswer`") — hipótese (não comprovada, mas plausível dado o texto que
+    # Agno injeta pedindo pro modelo "mencionar" os campos do output_schema) de
+    # que isso contribui para o gpt-oss-120b confundir o nome do schema com uma
+    # tool a chamar. Reescrito para descrever os campos esperados por nome
+    # (`status`/`answer`/`confidence`/`sql_used`/`sources`, já usados em outras
+    # regras do prompt) em vez de citar a classe — se "AgentAnswer" reaparecer
+    # aqui, essa reescrita foi perdida numa edição futura.
+    assert "AgentAnswer" not in SYSTEM_PROMPT
+    for field_name in ("status", "answer", "confidence", "sql_used", "sources"):
+        assert f"`{field_name}`" in SYSTEM_PROMPT

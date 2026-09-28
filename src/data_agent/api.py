@@ -122,6 +122,20 @@ def health() -> HealthResponse:
 # raciocínio do agente depende desse texto ser idêntico nos dois casos.
 _PROVIDER_ERROR_DETAIL = "Falha ao consultar o modelo de linguagem."
 
+# Quantas vezes `ask` tenta `agent.run()` no total (1 tentativa original + retries)
+# antes de desistir e degradar para `insufficient_data` quando o erro é
+# `tool_use_failed` (ver `_is_tool_use_failed_payload`) — não é rate limit, é uma
+# falha de geração de um único turno, então vale insistir mais do que uma vez.
+# Subido de 2 (1 retry) para 3 (2 retries) em 2026-09-24, depois da revalidação
+# completa da mesma data (`docs/eval_report.md`, seção "Revisão") mostrar que 1
+# retry só recuperava 2 de 6 ocorrências reais.
+_TOOL_USE_FAILED_MAX_ATTEMPTS = 3
+
+# Pequeno espaçamento entre tentativas de `tool_use_failed` — não é para evitar rate
+# limit (isso já é tratado à parte, ver `_ASK_RATE_LIMIT`/`ModelProviderError`), só
+# para não emendar tentativas de geração instantaneamente uma atrás da outra.
+_TOOL_USE_FAILED_RETRY_BACKOFF_SECONDS = 0.5
+
 # Header (não campo de `AgentAnswer`) para expor o custo em tokens de uma chamada,
 # sem alterar o contrato documentado em ADR-0005 — o schema de saída do agente é
 # decidido pelo `parser_model` (ver ADR-0006) e não faz sentido pedir a ele para
@@ -194,10 +208,14 @@ def _is_tool_use_failed_payload(content: object) -> bool:
     Ao contrário do que ``_is_provider_error_payload`` cobre (rate limit, etc.
     — falha de infraestrutura onde repetir na hora não ajuda), este é um erro
     de *geração* de um único turno: o ``failed_generation`` do erro já contém a
-    resposta correta, só mal-empacotada como ``tool_call``, e a chance do
-    modelo não repetir exatamente esse mesmo erro numa nova tentativa
-    independente é boa — por isso ``ask`` abaixo trata este caso específico com
-    um retry automático em vez de falhar direto.
+    resposta correta, só mal-empacotada como ``tool_call`` — por isso ``ask``
+    abaixo trata este caso específico com retries automáticos (ver
+    ``_TOOL_USE_FAILED_MAX_ATTEMPTS``) em vez de falhar direto. **Atualizado
+    2026-09-24**: a revalidação completa de 2026-09-24 (``docs/eval_report.md``,
+    seção "Revisão") mostrou que uma única retentativa só recupera cerca de 1/3
+    das ocorrências reais (não a "boa chance" que se supunha quando só havia o
+    incidente isolado de 2026-09-21) — por isso o número de tentativas subiu de
+    2 para 3.
     """
     if not isinstance(content, str):
         return False
@@ -226,7 +244,8 @@ def ask(request: Request, payload: AskRequest, response: Response) -> AgentAnswe
     — ou uma tool/exceção que escapou do agente) vira um erro HTTP. A exceção é o
     erro ``tool_use_failed`` coberto por ``_is_tool_use_failed_payload`` (ver sua
     docstring): tratado como falha transitória do modelo, não de infraestrutura
-    — uma nova tentativa, e se ela também falhar, ``status="insufficient_data"``
+    — até ``_TOOL_USE_FAILED_MAX_ATTEMPTS`` tentativas no total (com um pequeno
+    backoff entre elas), e se todas falharem, ``status="insufficient_data"``
     com 200 em vez de erro HTTP.
 
     Quando ``run_output`` chega a existir (sucesso ou os dois ramos de "saída não
@@ -235,35 +254,58 @@ def ask(request: Request, payload: AskRequest, response: Response) -> AgentAnswe
     que ``agent.run()`` levanta antes de devolver nada.
 
     Todo log estruturado emitido a partir daqui carrega ``duration_seconds``
-    (``time.perf_counter()`` desde antes de ``agent.run()``, incluindo o retry de
-    ``tool_use_failed`` se acontecer) — usado para medir o impacto real de mudanças
+    (``time.perf_counter()`` desde antes de ``agent.run()``, incluindo as
+    tentativas extras de ``tool_use_failed`` se acontecerem) — usado para medir
+    o impacto real de mudanças
     de latência (ver docs/adrs/0006-troca-de-provedor-llm-para-groq.md, seção
     "Otimização de latência") sem depender só do Langfuse.
     """
     logger.info("agent_call_started", question=payload.question)
     agent = get_agent()
     # `time.perf_counter()` (não `time.time()`, que pode voltar por ajuste de
-    # relógio do sistema) mede a latência fim-a-fim de `agent.run()` — incluindo o
-    # retry do `tool_use_failed` abaixo, se acontecer — para medir o impacto real
-    # das otimizações de latência (remoção de `get_schema` como tool, `parser_model`
-    # menor, `max_tokens` — ver docs/adrs/0006-troca-de-provedor-llm-para-groq.md,
-    # seção "Otimização de latência") comparando `duration_seconds` nos logs
-    # estruturados antes/depois, sem precisar consultar o Langfuse manualmente.
+    # relógio do sistema) mede a latência fim-a-fim de `agent.run()` — incluindo
+    # as tentativas extras de `tool_use_failed` abaixo, se acontecerem — para
+    # medir o impacto real das otimizações de latência (remoção de `get_schema`
+    # como tool, `parser_model` menor, `max_tokens` — ver
+    # docs/adrs/0006-troca-de-provedor-llm-para-groq.md, seção "Otimização de
+    # latência") comparando `duration_seconds` nos logs estruturados
+    # antes/depois, sem precisar consultar o Langfuse manualmente.
     start_time = time.perf_counter()
     try:
-        run_output = agent.run(payload.question)
-        if _is_tool_use_failed_payload(run_output.content):
+        for attempt in range(1, _TOOL_USE_FAILED_MAX_ATTEMPTS + 1):
+            run_output = agent.run(payload.question)
+            if not _is_tool_use_failed_payload(run_output.content):
+                if attempt > 1:
+                    # Só logado quando uma tentativa >1 se recupera — a 1ª
+                    # tentativa bem-sucedida (o caso comum) já sai coberta pelo
+                    # `agent_call_completed` de sempre, sem ruído extra no log.
+                    logger.info(
+                        "agent_call_tool_use_failed_recovered",
+                        question=payload.question,
+                        attempt=attempt,
+                        max_attempts=_TOOL_USE_FAILED_MAX_ATTEMPTS,
+                        duration_seconds=round(time.perf_counter() - start_time, 3),
+                    )
+                break
             # Ver docstring de `_is_tool_use_failed_payload`: erro de geração de
             # um único turno (o modelo hallucina uma tool_call para o nome do
             # output_schema), não de infraestrutura — vale a pena tentar de novo
-            # antes de desistir.
+            # antes de desistir. Cada tentativa (sucesso ou falha) é logada
+            # individualmente para que a taxa de recuperação seja mensurável em
+            # produção sem precisar reproduzir manualmente (ver
+            # `docs/eval_report.md`, seção "Revisão" de 2026-09-24).
+            will_retry = attempt < _TOOL_USE_FAILED_MAX_ATTEMPTS
             logger.warning(
-                "agent_call_tool_use_failed_retry",
+                "agent_call_tool_use_failed_attempt",
                 question=payload.question,
                 content=run_output.content,
+                attempt=attempt,
+                max_attempts=_TOOL_USE_FAILED_MAX_ATTEMPTS,
+                will_retry=will_retry,
                 duration_seconds=round(time.perf_counter() - start_time, 3),
             )
-            run_output = agent.run(payload.question)
+            if will_retry:
+                time.sleep(_TOOL_USE_FAILED_RETRY_BACKOFF_SECONDS)
     except ModelProviderError as exc:
         is_timeout = isinstance(exc.__cause__, groq.APITimeoutError)
         logger.error(
@@ -296,16 +338,18 @@ def ask(request: Request, payload: AskRequest, response: Response) -> AgentAnswe
 
     if not isinstance(run_output.content, AgentAnswer):
         if _is_tool_use_failed_payload(run_output.content):
-            # A retentativa em `ask` acima também caiu no mesmo erro `tool_use_failed`
-            # (ver `_is_tool_use_failed_payload`) — em vez de expor isso como 502 para
+            # Todas as `_TOOL_USE_FAILED_MAX_ATTEMPTS` tentativas em `ask` acima
+            # caíram no mesmo erro `tool_use_failed` (ver
+            # `_is_tool_use_failed_payload`) — em vez de expor isso como 502 para
             # quem usa a demo pública, devolve uma `AgentAnswer` honesta com 200: é o
             # mesmo tipo de degradação graciosa que ADR-0005 já define para
             # `insufficient_data`, só que a causa aqui é uma falha pontual do modelo
             # em formatar a resposta, não falta de dado.
             logger.error(
-                "agent_call_tool_use_failed_persisted_after_retry",
+                "agent_call_tool_use_failed_persisted_after_retries",
                 question=payload.question,
                 content=run_output.content,
+                attempts=_TOOL_USE_FAILED_MAX_ATTEMPTS,
                 total_tokens=total_tokens,
                 duration_seconds=duration_seconds,
             )
@@ -315,8 +359,9 @@ def ask(request: Request, payload: AskRequest, response: Response) -> AgentAnswe
                 status="insufficient_data",
                 answer=(
                     "O modelo de linguagem teve uma falha transitória ao formatar a "
-                    "resposta (mesmo após uma nova tentativa); não foi possível "
-                    "confirmar a resposta com segurança agora. Tente novamente."
+                    f"resposta (mesmo após {_TOOL_USE_FAILED_MAX_ATTEMPTS - 1} novas "
+                    "tentativas); não foi possível confirmar a resposta com segurança "
+                    "agora. Tente novamente."
                 ),
                 confidence=0.0,
                 sql_used=[],
