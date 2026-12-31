@@ -1,23 +1,33 @@
 # data-agent
 
+**Demo público: <https://olist-agent.onrender.com/>**
+
+> A primeira resposta pode demorar cerca de 1 minuto: o plano gratuito do Render suspende o
+> serviço quando ele fica sem uso, e o container precisa subir de novo.
+
 Agente de IA "data-aware" de portfólio que responde perguntas em linguagem natural sobre a
-base de vendas Olist Brazilian E-Commerce, consultando dados reais via tool-calling — nunca
-inventando números.
+base de vendas Olist Brazilian E-Commerce, consultando dados reais via tool-calling, com
+instrução explícita para não inventar números.
 
 ## O problema
 
 Um agente de IA que "chuta" números plausíveis quando não sabe a resposta é inútil (ou pior,
 perigoso) em produção: uma resposta errada com aparência de confiança é mais difícil de pegar
-do que um erro óbvio. Este projeto existe para testar, de ponta a ponta, uma arquitetura onde
-isso não pode acontecer por construção — não só por instrução no prompt:
+do que um erro óbvio. Este projeto testa, de ponta a ponta, uma arquitetura que reduz esse
+risco, mas não o elimina: parte da proteção está no código e parte depende de o modelo seguir o
+prompt.
 
-- Toda afirmação numérica precisa vir de uma linha efetivamente devolvida por uma consulta SQL
-  real, executada nesta mesma requisição, contra o warehouse (nunca calculada, estimada ou
-  "lembrada" pelo modelo).
-- Quando os dados não cobrem a pergunta (período fora da janela coberta, entidade inexistente,
-  métrica que não existe nas tabelas), o agente recusa explicitamente (`insufficient_data`/
-  `out_of_scope`) em vez de aproximar.
-- Essa alegação é medida, não só afirmada: `scripts/run_eval.py` roda um dataset de perguntas
+- **O que o código garante:** cada consulta do agente é uma única instrução `SELECT` somente
+  leitura, restrita às 8 tabelas do Olist e com `LIMIT` de 1.000 linhas; e toda resposta do
+  agente devolvida pela API segue um formato validado (`status`, `answer`, `confidence`,
+  `sql_used`, `sources`).
+- **O que depende do prompt:** que o número escrito na resposta venha da consulta, e que o
+  agente recuse corretamente (`insufficient_data`/`out_of_scope`) quando os dados não cobrem a
+  pergunta (período fora da janela coberta, entidade inexistente, métrica que não existe nas
+  tabelas).
+- **O que não é verificado:** o código não confere o número da resposta contra o resultado do
+  SQL.
+- **Como isso é medido:** `scripts/run_eval.py` roda um dataset de perguntas
   (incluindo armadilhas desenhadas para induzir alucinação) contra a API real e reporta taxa de
   acerto, taxa de alucinação e taxa de recusa indevida — ver [Resultados da avaliação](#resultados-da-avaliação)
   abaixo.
@@ -30,7 +40,26 @@ convenções deste repositório (stack, layout, checklist de contribuição) est
 
 ## Como rodar
 
-Requer Docker e um `data/warehouse.duckdb` gerado localmente. `docker-compose.yml` monta esse
+Requer [uv](https://docs.astral.sh/uv/), Docker e uma chave de API da Groq.
+
+Antes de tudo, baixe os dados: os CSVs não são versionados neste repositório. Eles estão no
+Kaggle, em [olistbr/brazilian-ecommerce](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce).
+Extraia os arquivos direto em `data/raw/olist/`, sem subpasta. `scripts/load_data.py` espera
+estes 8, com estes nomes:
+
+- `olist_customers_dataset.csv`
+- `olist_sellers_dataset.csv`
+- `olist_products_dataset.csv`
+- `olist_geolocation_dataset.csv`
+- `olist_orders_dataset.csv`
+- `olist_order_items_dataset.csv`
+- `olist_order_payments_dataset.csv`
+- `olist_order_reviews_dataset.csv`
+
+O dataset traz um nono arquivo, `product_category_name_translation.csv`, que não é usado.
+
+Com os CSVs no lugar, os comandos abaixo geram o `data/warehouse.duckdb` e sobem a API.
+`docker-compose.yml` monta esse
 arquivo como volume — como ele já existe no caminho esperado quando o container sobe, o passo
 de boot que busca o warehouse no S3 (`data_agent.warehouse_fetch`, ver
 [ADR-0010](docs/adrs/0010-hospedagem-do-demo-publico.md)) nem chega a disparar localmente, e as
@@ -60,21 +89,42 @@ via `slowapi`) — devolve `429` acima disso, mesmo localmente.
 
 ## Resultados da avaliação
 
-Gerados por `uv run python scripts/run_eval.py` contra `tests/golden_questions.jsonl` (26
-perguntas: respondíveis + armadilhas de período fora da janela, entidade inexistente e métrica
-fora de escopo). Números completos, por pergunta, em [docs/eval_report.md](docs/eval_report.md).
+Rodada vigente: **28/09/2026**, com as **28 perguntas** de `tests/golden_questions.jsonl` (16
+respondíveis e 12 armadilhas: período fora da janela, entidade inexistente e pedidos fora de
+escopo), contra a API local e com o `SYSTEM_PROMPT` de fingerprint `f16f0c462cdc`.
 
 | Métrica | Valor | Base |
 |---|---|---|
-| Taxa de acerto | 95,7% | 22/23 |
-| Taxa de alucinação | 0,0% | 0/7 (perguntas-armadilha) |
+| Taxa de acerto | 100,0% | 28/28 (todas as perguntas) |
+| Taxa de alucinação | 0,0% | 0/12 (perguntas-armadilha) |
 | Taxa de recusa indevida | 0,0% | 0/16 (perguntas respondíveis) |
 
-As três métricas excluem falhas de infraestrutura (rate limit/timeout/erro do provedor Groq —
-3/26 nesta execução), que não são atribuíveis ao raciocínio do agente. A metodologia completa,
-incluindo o ajuste de `SYSTEM_PROMPT` motivado pela execução anterior (92,3%/10%/0%) e a
-investigação de cada mismatch, está em
-[ADR-0009](docs/adrs/0009-golden-dataset-e-metricas-de-avaliacao.md).
+> **Atenção: esta medição está contaminada e será refeita.** O `SYSTEM_PROMPT` contém, em
+> exemplos e descrições, a resposta de pelo menos 6 das 28 perguntas:
+>
+> - **q01 e q02:** os valores exatos aparecem como exemplo de formatação numérica.
+> - **q15 e q19:** os valores aparecem na descrição do schema e em um exemplo de recusa.
+> - **q22 e q27:** o próprio caso da pergunta aparece como exemplo de quando recusar.
+>
+> Além dessas, o prompt usa casos parecidos com **q10** (lucro líquido) e **q24** (assinantes)
+> como exemplos de fora do escopo. Enquanto a medição não for refeita, não leia os 100% como
+> estimativa do desempenho em perguntas novas.
+
+Para rodar a avaliação, com a API no ar:
+
+```bash
+uv run python scripts/run_eval.py --throttle-seconds 15 --output /tmp/eval_report_novo.md
+```
+
+O intervalo de 15s é o usado nesta rodada; o padrão do script (2s) esbarra no limite de 5
+requisições por minuto de `POST /ask`. O `--output` evita apagar o histórico do relatório: sem
+ele, o script sobrescreve `docs/eval_report.md` inteiro, incluindo as seções escritas à mão.
+
+Falhas de infraestrutura (rate limit, timeout ou erro da Groq) ficam fora das três métricas;
+nesta rodada não houve nenhuma. O resultado por pergunta e o histórico das rodadas estão em
+[docs/eval_report.md](docs/eval_report.md); a metodologia, em
+[ADR-0009](docs/adrs/0009-golden-dataset-e-metricas-de-avaliacao.md), escrito quando o dataset
+tinha 26 perguntas.
 
 ## Limitações conhecidas
 
@@ -89,7 +139,7 @@ relações e as armadilhas específicas de cada uma). Resumo:
    `customers`/`sellers` — não é um geocodificador de endereço exato.
 4. **~3% dos pedidos não têm data de entrega ao cliente preenchida** — métricas de prazo de
    entrega só devem considerar pedidos efetivamente entregues.
-5. **~0,6% dos produtos não têm categoria preenchida.**
+5. **~1,9% dos produtos (610 de 32.951) não têm categoria preenchida.**
 6. **`review_id` sozinho não é chave única** — a chave real é (`review_id`, `order_id`).
 7. **O texto livre de reviews não é usado como fonte de verdade quantitativa** pelo agente (ver
    [Escopo](docs/architecture.md#escopo) em `docs/architecture.md`).
