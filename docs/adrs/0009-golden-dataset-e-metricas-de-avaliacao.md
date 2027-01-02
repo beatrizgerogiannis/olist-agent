@@ -210,6 +210,28 @@ separador de milhar agora), com teste de regressão reproduzindo o texto real do
 falta desses dois foi exatamente o que tornou esta investigação mais lenta do que precisava
 ser.
 
+### 7. Avaliação do holdout com `--results` (2027-01-01)
+
+`scripts/run_eval.py` passou a avaliar também `tests/golden_holdout.jsonl`. Sem `--results`, o
+comportamento das decisões anteriores não muda.
+
+- **Ambíguas**: qualquer valor de `accepted_values` dentro da `tolerance` é acerto, e todas as
+  interpretações que bateram são registradas. A comparação é só numérica, então o relatório traz
+  a resposta completa e pede revisão manual da interpretação.
+- **Retomada**: `--results` grava cada resultado assim que a pergunta termina. Repetir o comando
+  pula as já avaliadas e refaz as que tiveram falha de infraestrutura. Fingerprint diferente ou
+  pergunta alterada param com erro, para não misturar avaliações distintas.
+- **Parada antecipada**: com `--results`, 2 perguntas seguidas com falha de infraestrutura
+  encerram a execução. Com o orçamento diário esgotado, insistir não resolve (ver Negativas).
+- **HTTP 429 da própria API (ADR-0010)**: com `--results`, conta como infraestrutura. Como
+  `unexpected_error`, ficaria salvo como erro do agente e nunca seria refeito.
+- **`tool_use_failed` persistente**: a API devolve `insufficient_data` com um texto fixo. Com
+  `--results`, isso vira `invalid_output`, senão uma pergunta impossível contaria como recusa
+  correta sem o agente ter decidido recusar. Não é refeita: um usuário real receberia a mesma
+  falha. A detecção depende do texto de `api.py`; um teste a confere contra a API real.
+
+Limitação: o fingerprint é do `prompts.py` local, não da API no ar. Reinicie a API antes de medir.
+
 ## Consequências
 
 ### Positivas

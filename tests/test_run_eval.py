@@ -1,25 +1,38 @@
+import json
 import time
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
+import run_eval
 from fastapi import status
+from fastapi.testclient import TestClient
 from run_eval import (
+    AcceptedValue,
     EvalOutcome,
     GoldenQuestion,
+    ReportContext,
     RetryConfig,
     _classify,
     _is_infra_response,
     _prompt_fingerprint,
+    _reclassify_failed_generation,
     _response_total_tokens,
     ask_with_retries,
     compute_metrics,
     evaluate_question,
     extract_numbers,
     load_questions,
+    main,
+    match_interpretations,
     matches_expected,
     render_report,
 )
+
+from data_agent import api
 
 
 def _question(
@@ -387,3 +400,401 @@ def test_render_report_mismatch_diagnostics_include_answer_and_sql() -> None:
     assert "Foram entregues 96 478 pedidos." in report
     assert "SELECT COUNT(*) AS delivered_count" in report
     assert "Nenhum mismatch nesta execução." not in report
+
+
+GOLDEN_PATH = Path(__file__).parent / "golden_questions.jsonl"
+HOLDOUT_PATH = Path(__file__).parent / "golden_holdout.jsonl"
+_NEW_REPORT_SECTIONS = ("## Resultado por categoria", "## Perguntas ambíguas", "Resultados lidos")
+
+
+def _ambiguous_question() -> GoldenQuestion:
+    return GoldenQuestion(
+        id="a01",
+        question="Quanto faturou?",
+        expected_status="answered",
+        expected_value=100.0,
+        tolerance=0.01,
+        notes="nota",
+        category="ambigua",
+        accepted_values=(AcceptedValue("sem frete", 100.0), AcceptedValue("com frete", 250.5)),
+    )
+
+
+class TestAcceptedValues:
+    def test_second_interpretation_is_correct_and_recorded(self) -> None:
+        question = _ambiguous_question()
+        answer = "O faturamento foi R$ 250,50."
+
+        assert _classify(question, "answered", answer) == "correct"
+        assert match_interpretations(question, answer) == ["com frete"]
+
+    def test_all_matching_interpretations_are_recorded(self) -> None:
+        answer = "Foram R$ 100,00 sem frete e R$ 250,50 com frete."
+        assert match_interpretations(_ambiguous_question(), answer) == ["sem frete", "com frete"]
+
+    def test_value_outside_the_list_or_tolerance_is_rejected(self) -> None:
+        question = _ambiguous_question()
+        for answer in ("Foram R$ 180,00.", "Foram R$ 250,55."):
+            assert _classify(question, "answered", answer) == "other_mismatch"
+            assert match_interpretations(question, answer) == []
+
+    def test_holdout_file_loads_with_new_fields(self) -> None:
+        questions = load_questions(HOLDOUT_PATH)
+        ambiguous = [q for q in questions if q.category == "ambigua"]
+
+        assert ambiguous
+        assert all(q.accepted_values for q in ambiguous)
+        assert not any(q.accepted_values for q in questions if q.category != "ambigua")
+
+
+_OK = status.HTTP_200_OK
+_INFRA = (status.HTTP_504_GATEWAY_TIMEOUT, {"detail": "timeout"})
+_Reply = tuple[int, dict[str, Any]]
+
+
+class _FakeApi:
+    """API falsa: ``replies`` mapeia o texto da pergunta para a resposta HTTP."""
+
+    def __init__(self, replies: dict[str, _Reply]) -> None:
+        self.replies = replies
+        self.asked: list[str] = []
+        self.before_reply: Callable[[], None] = lambda: None
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        question = json.loads(request.content)["question"]
+        self.asked.append(question)
+        self.before_reply()
+        status_code, body = self.replies[question]
+        return httpx.Response(status_code, json=body, headers={"x-total-tokens": "10"})
+
+
+def _answer(text: str, answer_status: str = "answered") -> _Reply:
+    return _OK, {"status": answer_status, "answer": text, "sql_used": ["SELECT 1"]}
+
+
+@pytest.fixture
+def install_api(monkeypatch: pytest.MonkeyPatch) -> Callable[[dict[str, _Reply]], _FakeApi]:
+    """Faz ``main`` falar com uma ``_FakeApi`` em vez da rede, sem esperas reais."""
+    real_client = httpx.Client
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    def install(replies: dict[str, _Reply]) -> _FakeApi:
+        fake = _FakeApi(replies)
+        monkeypatch.setattr(
+            run_eval.httpx,
+            "Client",
+            lambda **_kwargs: real_client(transport=httpx.MockTransport(fake.handle)),
+        )
+        return fake
+
+    return install
+
+
+class _Workspace:
+    """Arquivos temporários de uma avaliação com 4 perguntas."""
+
+    def __init__(self, root: Path) -> None:
+        self.questions = root / "perguntas.jsonl"
+        self.results = root / "resultados.jsonl"
+        self.report = root / "resultados.md"
+        self.write_questions(["P1", "P2", "P3", "P4"])
+
+    def write_questions(self, texts: list[str]) -> None:
+        items = [
+            {
+                "id": f"t{number}",
+                "question": text,
+                "category": "respondivel",
+                "expected_status": "answered",
+                "expected_value": 42,
+                "tolerance": 0,
+                "accepted_values": [],
+                "notes": "n",
+            }
+            for number, text in enumerate(texts, start=1)
+        ]
+        self.questions.write_text("".join(json.dumps(item) + "\n" for item in items))
+
+    def run(self, *extra: str) -> int:
+        return main(
+            [
+                *("--questions", str(self.questions), "--results", str(self.results)),
+                *("--max-retries", "0", *extra),
+            ]
+        )
+
+    def records(self) -> list[dict[str, Any]]:
+        return [json.loads(line) for line in self.results.read_text("utf-8").splitlines()]
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> _Workspace:
+    return _Workspace(tmp_path)
+
+
+_ALL_CORRECT = {f"P{number}": _answer("São 42.") for number in range(1, 5)}
+InstallApi = Callable[[dict[str, _Reply]], _FakeApi]
+
+
+class TestResults:
+    def test_each_result_is_on_disk_before_the_next_question(
+        self, workspace: _Workspace, install_api: InstallApi
+    ) -> None:
+        fake = install_api(_ALL_CORRECT)
+        workspace.results.touch()
+        saved_counts: list[int] = []
+        fake.before_reply = lambda: saved_counts.append(len(workspace.records()))
+
+        assert workspace.run() == 0
+        assert saved_counts == [0, 1, 2, 3]
+        assert workspace.records()[0] == {
+            "id": "t1",
+            "question": "P1",
+            "category": "respondivel",
+            "prompt_fingerprint": _prompt_fingerprint(),
+            "verdict": "correct",
+            "actual_status": "answered",
+            "answer": "São 42.",
+            "matched_interpretations": [],
+            "sql_used": ["SELECT 1"],
+            "total_tokens": 10,
+            "retries": 0,
+            "detail": "",
+        }
+
+    def test_resume_does_not_repeat_questions_and_reports_all(
+        self, workspace: _Workspace, install_api: InstallApi
+    ) -> None:
+        fake = install_api(_ALL_CORRECT)
+
+        assert workspace.run("--ids", "t1,t2") == 0
+        assert "2 de 4 perguntas avaliadas. Faltam: t3, t4." in workspace.report.read_text("utf-8")
+        assert workspace.run() == 0
+        assert workspace.run() == 0
+
+        assert fake.asked == ["P1", "P2", "P3", "P4"]
+        report = workspace.report.read_text("utf-8")
+        assert "| respondivel | 4 | 0 | 0 | 0 | 4 |" in report
+        assert "Todas as 4 perguntas foram avaliadas." in report
+        assert "somando as execuções retomadas (soma de `X-Total-Tokens`" in report
+        assert "**40**" in report
+
+    def test_infra_failure_is_saved_but_asked_again(
+        self, workspace: _Workspace, install_api: InstallApi
+    ) -> None:
+        # Inclui o 429 da própria API, que só conta como infraestrutura com --results.
+        rate_limited = (status.HTTP_429_TOO_MANY_REQUESTS, {"error": "Rate limit exceeded"})
+        fake = install_api({**_ALL_CORRECT, "P1": _INFRA, "P3": rate_limited})
+
+        assert workspace.run() == 0
+        assert [r["verdict"] for r in workspace.records()] == [
+            "infra_error",
+            "correct",
+            "infra_error",
+            "correct",
+        ]
+        assert "| respondivel | 2 | 0 | 0 | 2 | 4 |" in workspace.report.read_text("utf-8")
+
+        fake.replies = _ALL_CORRECT
+        fake.asked.clear()
+        assert workspace.run() == 0
+        assert fake.asked == ["P1", "P3"]
+        assert "| respondivel | 4 | 0 | 0 | 0 | 4 |" in workspace.report.read_text("utf-8")
+
+    def test_stops_after_two_consecutive_infra_failures_and_resumes(
+        self,
+        workspace: _Workspace,
+        install_api: InstallApi,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        fake = install_api({**_ALL_CORRECT, "P2": _INFRA, "P3": _INFRA})
+
+        assert workspace.run() == 1
+        assert fake.asked == ["P1", "P2", "P3"]
+        output = capsys.readouterr().out
+        assert "execução interrompida" in output
+        assert "Repita o mesmo comando para retomar" in output
+        assert "1 de 4 perguntas avaliadas. Faltam: t2, t3, t4." in workspace.report.read_text(
+            "utf-8"
+        )
+
+        fake.replies = _ALL_CORRECT
+        fake.asked.clear()
+        assert workspace.run() == 0
+        assert fake.asked == ["P2", "P3", "P4"]
+
+    def test_different_fingerprint_is_refused_without_calls_or_changes(
+        self,
+        workspace: _Workspace,
+        install_api: InstallApi,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        fake = install_api(_ALL_CORRECT)
+        assert workspace.run("--ids", "t1") == 0
+        before = workspace.results.read_bytes()
+        fake.asked.clear()
+
+        monkeypatch.setattr(run_eval, "SYSTEM_PROMPT", "outro prompt")
+
+        assert workspace.run() == 1
+        assert "fingerprint do prompt diferente" in capsys.readouterr().err
+        assert fake.asked == []
+        assert workspace.results.read_bytes() == before
+
+    def test_changed_question_text_is_refused(
+        self,
+        workspace: _Workspace,
+        install_api: InstallApi,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        fake = install_api(_ALL_CORRECT)
+        assert workspace.run("--ids", "t1") == 0
+        workspace.write_questions(["P1 alterada", "P2"])
+
+        assert workspace.run() == 1
+        assert "o texto da pergunta t1 mudou" in capsys.readouterr().err
+        assert fake.asked == ["P1"]
+
+    def test_truncated_last_line_is_discarded_and_asked_again(
+        self, workspace: _Workspace, install_api: InstallApi
+    ) -> None:
+        fake = install_api(_ALL_CORRECT)
+        assert workspace.run("--ids", "t1,t2") == 0
+        content = workspace.results.read_bytes()
+        # Corta no meio do "ã" de "São", como faria uma queda durante a gravação.
+        workspace.results.write_bytes(content[: content.rindex("ã".encode()) + 1])
+        fake.asked.clear()
+
+        assert workspace.run() == 0
+        assert fake.asked == ["P2", "P3", "P4"]
+        assert [r["id"] for r in workspace.records()] == ["t1", "t2", "t3", "t4"]
+
+    def test_file_that_is_not_results_is_refused_and_preserved(
+        self, workspace: _Workspace, install_api: InstallApi
+    ) -> None:
+        install_api(_ALL_CORRECT)
+        workspace.results.write_text("anotações sem quebra de linha")
+
+        assert workspace.run() == 1
+        assert workspace.results.read_text() == "anotações sem quebra de linha"
+
+
+def test_original_questions_file_still_works_without_results(
+    tmp_path: Path, install_api: InstallApi
+) -> None:
+    questions = load_questions(GOLDEN_PATH)
+    replies = {
+        q.question: _answer(
+            f"Valor: {q.expected_value}." if q.expected_value is not None else "Não há dados.",
+            q.expected_status,
+        )
+        for q in questions
+    }
+    # Sem --results, nem a parada antecipada nem o 429 como infraestrutura se aplicam.
+    for question in questions[:3]:
+        replies[question.question] = _INFRA
+    replies[questions[3].question] = (status.HTTP_429_TOO_MANY_REQUESTS, {"error": "limite"})
+    fake = install_api(replies)
+    output = tmp_path / "relatorio.md"
+
+    exit_code = main(
+        ["--questions", str(GOLDEN_PATH), "--output", str(output), "--max-retries", "0"]
+    )
+
+    assert exit_code == 0
+    assert fake.asked == [q.question for q in questions]
+    assert [path.name for path in tmp_path.iterdir()] == ["relatorio.md"]
+    report = output.read_text("utf-8")
+    assert f"usando `{GOLDEN_PATH.as_posix()}` ({len(questions)} perguntas)" in report
+    assert f"| Taxa de acerto | 96.0% | {len(questions) - 4}/{len(questions) - 3} |" in report
+    assert f"| {questions[3].id} | answered | HTTP 429 | unexpected_error |" in report
+    assert not any(section in report for section in _NEW_REPORT_SECTIONS)
+
+
+def test_report_by_category_and_ambiguous_review() -> None:
+    answerable = GoldenQuestion("h1", "R?", "answered", 1, 0, "n", category="respondivel")
+    trap = GoldenQuestion("h3", "I?", "out_of_scope", None, None, "n", category="impossivel")
+    matched, refused = _ambiguous_question(), _ambiguous_question()
+    outcomes = [
+        EvalOutcome(answerable, "correct", "answered", "1", 0),
+        EvalOutcome(answerable, "unwarranted_refusal", "insufficient_data", "não sei", 0),
+        EvalOutcome(
+            matched,
+            "correct",
+            "answered",
+            "Foram R$ 250,50.\nCom frete.",
+            0,
+            matched_interpretations=["com frete"],
+        ),
+        EvalOutcome(refused, "unwarranted_refusal", "insufficient_data", "Recusa completa.", 0),
+        EvalOutcome(trap, "correct", "out_of_scope", "fora", 0),
+        EvalOutcome(trap, "hallucination", "answered", "7", 0),
+        EvalOutcome(trap, "infra_error", None, None, 5, "timeout"),
+    ]
+
+    report = render_report(
+        compute_metrics(outcomes),
+        outcomes,
+        base_url="http://x",
+        prompt_fingerprint="f",
+        context=ReportContext(questions_path=Path("tests/golden_holdout.jsonl")),
+    )
+
+    assert "`tests/golden_holdout.jsonl` (7 perguntas)" in report
+    assert "| respondivel | 1 | 1 | 0 | 0 | 2 |" in report
+    assert "| ambigua | 1 | 1 | 0 | 0 | 2 |" in report
+    assert "| impossivel | 0 | 1 | 1 | 1 | 3 |" in report
+    # O aviso sai junto da taxa de acerto e de novo na seção de revisão.
+    metrics_section, review_section = report.split("## Perguntas ambíguas para revisão manual")
+    for section in (metrics_section, review_section):
+        assert "o acerto é conferido só pelo número. Falta a revisão manual" in section
+    assert "> Foram R$ 250,50.\n> Com frete." in review_section
+    assert "> Recusa completa." in review_section
+    assert "**Interpretações cujo valor aparece na resposta**: com frete" in review_section
+
+
+def test_persistent_tool_use_failed_from_real_api_is_not_a_correct_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A mensagem vem da própria API, com um agente falso: se o texto mudar em api.py,
+    # `_TOOL_USE_FAILED_ANSWER_RE` deixa de reconhecê-lo e este teste falha.
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    error = json.dumps({"error": {"message": "x", "code": "tool_use_failed"}})
+    run_output = SimpleNamespace(content=error, metrics=None)
+    monkeypatch.setattr(api, "get_agent", lambda: SimpleNamespace(run=lambda _q: run_output))
+    trap = _question("insufficient_data", None, None)
+
+    outcome = evaluate_question(
+        TestClient(api.app),
+        "http://testserver",
+        trap,
+        throttle_seconds=0,
+        retry_config=RetryConfig(0, 0.0, 1.0, 0.0),
+    )
+
+    assert outcome.verdict == "correct"  # Sem --results, a classificação não muda.
+    assert _reclassify_failed_generation(outcome).verdict == "invalid_output"
+
+
+def test_genuine_refusal_is_not_reclassified() -> None:
+    trap = _question("insufficient_data", None, None)
+    outcome = EvalOutcome(trap, "correct", "insufficient_data", "Não há dados de 2016.", 0)
+    assert _reclassify_failed_generation(outcome) is outcome
+
+
+def test_main_reclassifies_failed_generation_with_results(
+    workspace: _Workspace, install_api: InstallApi
+) -> None:
+    failed = _answer(
+        "O modelo de linguagem teve uma falha transitória ao formatar a resposta (mesmo após 2 "
+        "novas tentativas); não foi possível confirmar a resposta com segurança agora. "
+        "Tente novamente.",
+        "insufficient_data",
+    )
+    fake = install_api({**_ALL_CORRECT, "P1": failed})
+
+    assert workspace.run() == 0
+    assert workspace.records()[0]["verdict"] == "invalid_output"
+    assert workspace.run() == 0
+    assert fake.asked == ["P1", "P2", "P3", "P4"]  # Não é infraestrutura: não é refeita.
