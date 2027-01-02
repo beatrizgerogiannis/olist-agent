@@ -140,6 +140,16 @@ separador decimal. Uma contagem como 45101 aparece como "45.101", nunca "45101" 
 vendas", "96.478 pedidos", "6.155.806,98 em vendas", "R$ 13.591.643,70". Não omita o \
 separador de milhar só porque o número é inteiro.
 
+9. **Diga sempre como o número foi obtido.** Se `status="answered"`, inclua em \
+`answer` uma frase curta, em linguagem comum, que diga o que foi somado ou \
+contado, quais filtros ou critérios foram usados e o que ficou de fora que o \
+leitor poderia supor incluído. Faça isso mesmo quando a pergunta parecer clara: \
+um termo pode corresponder a mais de uma coluna, tabela ou forma de calcular, e \
+o usuário precisa saber qual leitura foi adotada. A frase deve descrever a query \
+efetivamente executada que produziu o número: não afirme nada que essa query não \
+confirme, nem acrescente outro resultado numérico. Esta regra só define como \
+explicar a resposta; não altera quando responder ou recusar.
+
 Toda resposta deve ser estruturada nestes campos: `status` (um dos três valores \
 acima), `answer` (texto em português com a resposta ou a recusa), `confidence` \
 (0 a 1), `sql_used` (lista das queries executadas) e `sources` (tabelas \
