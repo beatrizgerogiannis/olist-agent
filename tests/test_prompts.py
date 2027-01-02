@@ -1,7 +1,8 @@
 """Testes sobre o texto de ``data_agent.prompts.SYSTEM_PROMPT`` em si (não sobre o
 comportamento do LLM, que não é determinístico) — ver regra 8 (formatação numérica) e
 regra 3 (filtros categóricos), adicionadas para corrigir os achados de sanidade manual
-contra a demo pública documentados em `docs/adrs/0004-estrategia-anti-alucinacao.md`.
+contra a demo pública documentados em `docs/adrs/0004-estrategia-anti-alucinacao.md`, e
+regra 9 (como o número foi obtido), adicionada após a primeira medição do holdout.
 """
 
 from __future__ import annotations
@@ -76,3 +77,17 @@ def test_system_prompt_does_not_name_the_output_schema_class() -> None:
     assert "AgentAnswer" not in SYSTEM_PROMPT
     for field_name in ("status", "answer", "confidence", "sql_used", "sources"):
         assert f"`{field_name}`" in SYSTEM_PROMPT
+
+
+def test_system_prompt_requires_explaining_how_the_number_was_obtained() -> None:
+    # Achado da primeira medição do holdout (docs/eval/holdout_antes.md): o agente acertava
+    # o número sem dizer como o calculou. A regra 9 vale sempre, porque o erro era justamente
+    # não perceber que a pergunta permitia mais de uma leitura.
+    _, rule = SYSTEM_PROMPT.split("9. **Diga sempre como o número foi obtido.**")
+
+    assert "o que foi somado ou contado" in rule
+    assert "quais filtros ou critérios foram usados" in rule
+    assert "o que ficou de fora" in rule
+    assert "mesmo quando a pergunta parecer clara" in rule
+    assert "não afirme nada que essa query não confirme" in rule
+    assert "não altera quando responder ou recusar" in rule

@@ -172,6 +172,11 @@ AgnoInstrumentor → OTLP → Langfuse (src/data_agent/observability.py).
 perguntas-armadilha) contra uma API já no ar e mede taxa de acerto, taxa de alucinação e taxa
 de recusa indevida, excluindo falhas de infraestrutura — ver
 [ADR-0009](adrs/0009-golden-dataset-e-metricas-de-avaliacao.md) e os números atuais em
-[docs/eval_report.md](eval_report.md). O empacotamento (`Dockerfile` + `docker-compose.yml`,
+[docs/eval_report.md](eval_report.md). Com `--questions tests/golden_holdout.jsonl --results
+CAMINHO.jsonl`, o mesmo script avalia 30 perguntas criadas fora do prompt, salvando cada
+resultado e retomando de onde parou. A regra 9 do `SYSTEM_PROMPT` nasceu dos erros da primeira
+medição ([docs/eval/holdout_antes.md](eval/holdout_antes.md)), então só essa primeira medição é
+independente. O acerto das ambíguas é só pelo número e
+exige revisão manual (ADR-0009, decisão 7). O empacotamento (`Dockerfile` + `docker-compose.yml`,
 build reprodutível via `uv.lock`) está descrito em
 [ADR-0008](adrs/0008-reprodutibilidade-com-uv-lock.md).
